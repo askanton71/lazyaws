@@ -7,7 +7,7 @@ import shlex
 import sys
 import traceback
 
-from aws_common import get_session, run_check
+from aws_common import get_session, get_traced_client, run_check
 
 BANNER = r"""
 
@@ -274,6 +274,13 @@ class Shell:
             print(f"[!] Error while running module: {e}")
 
     # ---------- runall helpers per module ----------
+    def _save_discovery_error(self, service, region, exc):
+        meta = {"Service": "Coverage", "Target": f"{service}-discovery", "Region": region or "global",
+                "Profile": self.globals.get("profile") or "default"}
+        findings = [{"Check": f"SCAN-ERR {service} discovery incomplete", "StatusPlain": "UNKNOWN",
+                     "Details": str(exc), "Recommendation": "Restore API access and rerun this scope."}]
+        run_check(lambda args: (meta, findings, {}), None)
+
     def _runall_s3(self):
         """
         Enumerate all buckets and run S3 checks for each.
@@ -281,12 +288,13 @@ class Shell:
         profile = self.globals.get("profile")
         region_hint = self.globals.get("region")
         sess = get_session(profile, None)  # S3 list is regionless
-        s3 = sess.client("s3")
+        s3 = get_traced_client(sess, "s3", [], profile)
         try:
             resp = s3.list_buckets()
             buckets = [b["Name"] for b in resp.get("Buckets", [])]
         except Exception as e:
             print(f"[!] Failed to list buckets: {e}")
+            self._save_discovery_error("s3", region_hint, e)
             return
 
         print(f"Found {len(buckets)} buckets. Resolving regions & running checks...\n")
@@ -308,6 +316,7 @@ class Shell:
                 pass
             except Exception as e:
                 print(f"[!] Error running S3 checks for bucket {name}: {e}")
+                self._save_discovery_error(f"s3/{name}", bucket_region, e)
         print("\nDone.")
 
     def _runall_lambda(self):
@@ -321,7 +330,7 @@ class Shell:
         total = 0
         for r in regions:
             try:
-                lmb = sess.client("lambda", region_name=r)
+                lmb = get_traced_client(sess, "lambda", [], profile, r)
                 pager = lmb.get_paginator("list_functions")
                 for page in pager.paginate():
                     for fn in page.get("Functions", []):
@@ -335,8 +344,10 @@ class Shell:
                             pass
                         except Exception as e:
                             print(f"[!] Error on {name}@{r}: {e}")
+                            self._save_discovery_error(f"lambda/{name}", r, e)
             except Exception as e:
                 print(f"[i] Skip region {r}: {e}")
+                self._save_discovery_error("lambda", r, e)
         if total == 0:
             print("No Lambda functions found.")
         print("Done.")
@@ -352,7 +363,7 @@ class Shell:
         discovered = []
         for r in regions:
             try:
-                ec2 = sess.client("ec2", region_name=r)
+                ec2 = get_traced_client(sess, "ec2", [], profile, r)
                 pager = ec2.get_paginator("describe_instances")
                 for page in pager.paginate():
                     for res in page.get("Reservations", []):
@@ -360,6 +371,7 @@ class Shell:
                             discovered.append((r, inst.get("InstanceId")))
             except Exception as e:
                 print(f"[i] Skip region {r}: {e}")
+                self._save_discovery_error("ec2", r, e)
         print(f"Found {len(discovered)} instances across {len(regions)} region(s). Running EC2 checks...\n")
         if not discovered:
             print("No instances found.")
@@ -374,6 +386,7 @@ class Shell:
                 pass
             except Exception as e:
                 print(f"[!] Error on {iid}@{r}: {e}")
+                self._save_discovery_error(f"ec2/{iid}", r, e)
         print("Done.")
 
     def _runall_iam(self):
@@ -390,6 +403,7 @@ class Shell:
             pass
         except Exception as e:
             print(f"[!] Error while running IAM: {e}")
+            self._save_discovery_error("iam", region, e)
 
     def _runall_report(self):
         """
@@ -420,6 +434,7 @@ class Shell:
             pass
         except Exception as e:
             print(f"[!] Error while running exposure inventory: {e}")
+            self._save_discovery_error("exposure", ns.region, e)
 
     # ---------- runall dispatcher ----------
     def _do_runall(self, args: list[str]):

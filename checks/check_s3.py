@@ -48,6 +48,7 @@ from aws_common import (
     get_traced_client,
     run_check,
     OK, WARN, BAD, NA,
+    is_missing, AWS_READ_ERRORS,
 )
 
 # ------------------------------ helpers ------------------------------
@@ -62,7 +63,7 @@ def make_check(code: str, title: str, scope: str, apis: List[str]) -> str:
 
 def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: str,
                 apis: List[str], status_plain: str, details: str, recommendation: str):
-    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA}
+    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA, "UNKNOWN": WARN}
     findings.append({
         "Check": make_check(code, title, scope, apis),
         "Status": icon_map.get(status_plain, NA),
@@ -80,29 +81,35 @@ def get_bucket_region(s3_client, bucket: str) -> Optional[str]:
     return loc or "us-east-1"
 
 def _policy_has_tls_enforce(policy: Dict[str, Any], bucket_arn: str) -> bool:
-    # Look for Deny when aws:SecureTransport == false
+    covered = set()
     stmts = policy.get("Statement", [])
     if not isinstance(stmts, list):
         stmts = [stmts]
     for s in stmts:
-        if str(s.get("Effect")).lower() != "deny":
+        if str(s.get("Effect")).lower() != "deny" or not _universal_principal(s):
             continue
-        cond = s.get("Condition", {})
-        # StringEquals or Bool variants used in some templates
-        val = (
-            cond.get("Bool", {}).get("aws:SecureTransport") or
-            cond.get("StringEquals", {}).get("aws:SecureTransport") or
-            cond.get("NumericEquals", {}).get("aws:SecureTransport")
-        )
-        if str(val).lower() in ("false", "0"):
-            # scope to this bucket or objects
-            res = s.get("Resource")
-            if not res:
-                return True
-            resources = res if isinstance(res, list) else [res]
-            if any(r.startswith(bucket_arn) for r in resources):
-                return True
-    return False
+        actions = s.get("Action", [])
+        actions = [actions] if isinstance(actions, str) else actions
+        if not any(str(action).lower() in ("*", "s3:*") for action in actions):
+            continue
+        cond = s.get("Condition") or {}
+        if len(cond) != 1 or set(cond.get("Bool", {})) != {"aws:SecureTransport"}:
+            continue
+        if str(cond["Bool"]["aws:SecureTransport"]).lower() != "false":
+            continue
+        resources = s.get("Resource", [])
+        resources = [resources] if isinstance(resources, str) else resources
+        if "*" in resources:
+            return True
+        covered.update(resources)
+    return {bucket_arn, bucket_arn + "/*"}.issubset(covered)
+
+
+def _universal_principal(statement):
+    principal = statement.get("Principal")
+    if isinstance(principal, dict):
+        principal = principal.get("AWS")
+    return principal == "*" or principal == ["*"]
 
 def _policy_requires_kms_on_put(policy: Dict[str, Any], bucket_arn: str) -> bool:
     # Detect Deny for PutObject that lacks KMS SSE headers
@@ -110,11 +117,11 @@ def _policy_requires_kms_on_put(policy: Dict[str, Any], bucket_arn: str) -> bool
     if not isinstance(stmts, list):
         stmts = [stmts]
     for s in stmts:
-        if str(s.get("Effect")).lower() != "deny":
+        if str(s.get("Effect")).lower() != "deny" or not _universal_principal(s):
             continue
         act = s.get("Action")
         acts = act if isinstance(act, list) else [act]
-        if not any(str(a).lower().endswith("putobject") for a in acts):
+        if not any(str(a).lower() in ("s3:putobject", "s3:*", "*") for a in acts):
             continue
         cond = s.get("Condition", {})
         # Require x-amz-server-side-encryption == aws:kms
@@ -125,7 +132,7 @@ def _policy_requires_kms_on_put(policy: Dict[str, Any], bucket_arn: str) -> bool
         ):
             res = s.get("Resource")
             resources = res if isinstance(res, list) else [res]
-            if any(r.startswith(f"{bucket_arn}/") or r == f"{bucket_arn}/*" for r in resources):
+            if any(r in ("*", f"{bucket_arn}/*") for r in resources) and len(cond) == 1 and len(cond["StringNotEquals"]) == 1:
                 return True
     return False
 
@@ -145,7 +152,7 @@ def analyze(args):
     api_trace: List[Dict[str, Any]] = []
     sess = get_session(profile, region_hint)
     s3 = get_traced_client(sess, "s3", api_trace, profile, None)  # regionless for some APIs
-    s3control = get_traced_client(sess, "s3control", api_trace, profile, None)
+    s3control = get_traced_client(sess, "s3control", api_trace, profile, region_hint or "us-east-1")
     sts = get_traced_client(sess, "sts", api_trace, profile, None)
 
     findings: List[Dict[str, Any]] = []
@@ -153,8 +160,10 @@ def analyze(args):
     # resolve bucket region
     try:
         bucket_region = get_bucket_region(s3, bucket)
-    except ClientError as e:
-        bucket_region = region_hint or "—"
+    except AWS_READ_ERRORS as e:
+        bucket_region = region_hint or sess.region_name or "us-east-1"
+        add_finding(findings, "S3-ERR", "Bucket region lookup incomplete", "Bucket", ["s3:GetBucketLocation"],
+                    "UNKNOWN", str(e), "Restore permission to resolve the bucket region.")
 
     # For region-specific calls, create a regional S3
     s3r = get_traced_client(sess, "s3", api_trace, profile, bucket_region)
@@ -179,7 +188,7 @@ def analyze(args):
                             f"RestrictPublicBuckets={cfg.get('RestrictPublicBuckets')}"])
         add_finding(findings, "S3-001", "Bucket Public Access Block", "Bucket", ["s3:GetPublicAccessBlock"],
                     status, details, "Ensure all four BPA flags are true.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-001", "Bucket Public Access Block", "Bucket", ["s3:GetPublicAccessBlock"],
                     "WARN", f"Cannot read: {e}", "Enable BPA on bucket.")
 
@@ -197,7 +206,7 @@ def analyze(args):
                                 f"RestrictPublicBuckets={cfg.get('RestrictPublicBuckets')}"])
             add_finding(findings, "S3-002", "Account BPA (s3control)", "Account", ["s3control:GetPublicAccessBlock"],
                         status, details, "Consider enabling account-wide BPA.")
-        except ClientError as e:
+        except AWS_READ_ERRORS as e:
             add_finding(findings, "S3-002", "Account BPA (s3control)", "Account", ["s3control:GetPublicAccessBlock"],
                         "WARN", f"Cannot read: {e}", "Consider enabling account-wide BPA.")
     else:
@@ -212,7 +221,7 @@ def analyze(args):
         status = "OK" if oo == "BucketOwnerEnforced" else "WARN"
         add_finding(findings, "S3-003", "Object Ownership", "Bucket", ["s3:GetBucketOwnershipControls"],
                     status, f"ObjectOwnership={oo}", "Use BucketOwnerEnforced to disable ACLs.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-003", "Object Ownership", "Bucket", ["s3:GetBucketOwnershipControls"],
                     "WARN", f"Cannot read: {e}", "Enable BucketOwnerEnforced if possible.")
 
@@ -230,7 +239,7 @@ def analyze(args):
         add_finding(findings, "S3-004", "Bucket ACL", "Bucket", ["s3:GetBucketAcl"],
                     status, "Public grants present." if public else "Owner-only ACL; no public grants.",
                     "Keep ACLs disabled/minimal; prefer BucketOwnerEnforced.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-004", "Bucket ACL", "Bucket", ["s3:GetBucketAcl"],
                     "WARN", f"Cannot read: {e}", "Prefer ACLs disabled with OwnershipControls.")
 
@@ -243,7 +252,7 @@ def analyze(args):
         add_finding(findings, "S3-005", "Default encryption", "Bucket", ["s3:GetBucketEncryption"],
                     status, f"SSEAlgorithm={alg}",
                     "Prefer SSE-KMS with CMK for sensitive data.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-005", "Default encryption", "Bucket", ["s3:GetBucketEncryption"],
                     "WARN", f"No default encryption or cannot read: {e}",
                     "Enable default encryption, preferably SSE-KMS (CMK).")
@@ -255,7 +264,7 @@ def analyze(args):
         status = "OK" if st == "Enabled" else "WARN"
         add_finding(findings, "S3-006", "Versioning", "Bucket", ["s3:GetBucketVersioning"],
                     status, f"Status={st or 'NotConfigured'}", "Enable versioning for recovery.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-006", "Versioning", "Bucket", ["s3:GetBucketVersioning"],
                     "WARN", f"Cannot read: {e}", "Enable versioning for recovery.")
 
@@ -274,7 +283,7 @@ def analyze(args):
         add_finding(findings, "S3-008", "Lifecycle: Abort MPU", "Bucket", ["s3:GetBucketLifecycleConfiguration"],
                     "OK" if has_abort else "WARN", "AbortIncompleteMultipartUpload present." if has_abort else "Unknown/Not set.",
                     "Add AbortIncompleteMultipartUpload to lifecycle.")
-    except ClientError:
+    except AWS_READ_ERRORS:
         add_finding(findings, "S3-007", "Lifecycle rules", "Bucket", ["s3:GetBucketLifecycleConfiguration"],
                     "WARN", "No lifecycle or cannot read.", "Configure lifecycle policies.")
         add_finding(findings, "S3-008", "Lifecycle: Abort MPU", "Bucket", ["s3:GetBucketLifecycleConfiguration"],
@@ -288,7 +297,7 @@ def analyze(args):
                     "OK" if enabled else "WARN",
                     "Enabled" if enabled else "Disabled",
                     "Enable server access logging or CloudTrail Data Events for S3.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "S3-009", "Server access logging", "Bucket", ["s3:GetBucketLogging"],
                     "WARN", f"Cannot read: {e}", "Enable S3 access logs / CT data events.")
 
@@ -298,7 +307,7 @@ def analyze(args):
     try:
         pol = s3r.get_bucket_policy(Bucket=bucket)
         policy_doc = json.loads(pol.get("Policy", "{}"))
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         policy_doc = None
 
     if policy_doc:
@@ -323,9 +332,10 @@ def analyze(args):
         s3r.get_bucket_website(Bucket=bucket)
         add_finding(findings, "S3-012", "Website hosting", "Bucket", ["s3:GetBucketWebsite"],
                     "WARN", "Configured", "Keep disabled unless needed.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "S3-012", "Website hosting", "Bucket", ["s3:GetBucketWebsite"],
-                    "OK", "Not configured", "Keep disabled unless needed.")
+                    "OK" if is_missing(exc, "NoSuchWebsiteConfiguration") else "UNKNOWN",
+                    "Not configured" if is_missing(exc, "NoSuchWebsiteConfiguration") else f"Cannot read: {exc}", "Keep disabled unless needed.")
 
     # S3-013 CORS
     try:
@@ -335,16 +345,17 @@ def analyze(args):
         add_finding(findings, "S3-013", "CORS", "Bucket", ["s3:GetBucketCors"],
                     status, f"{len(rules)} rule(s) present." if rules else "Not configured",
                     "Keep minimal CORS; add only if required.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "S3-013", "CORS", "Bucket", ["s3:GetBucketCors"],
-                    "OK", "Not configured", "Keep minimal CORS; add only if required.")
+                    "OK" if is_missing(exc, "NoSuchCORSConfiguration") else "UNKNOWN",
+                    "Not configured" if is_missing(exc, "NoSuchCORSConfiguration") else f"Cannot read: {exc}", "Keep minimal CORS; add only if required.")
 
     # S3-014 Replication
     try:
         rep = s3r.get_bucket_replication(Bucket=bucket)
         add_finding(findings, "S3-014", "Replication", "Bucket", ["s3:GetBucketReplication"],
                     "OK", "Replication configured.", "Ensure CRR/SRR meets business RPO/RTO.")
-    except ClientError:
+    except AWS_READ_ERRORS:
         add_finding(findings, "S3-014", "Replication", "Bucket", ["s3:GetBucketReplication"],
             "NA", "No replication", "Configure if business requires CRR/SRR.")
 
@@ -359,7 +370,7 @@ def analyze(args):
         add_finding(findings, "S3-015", "Notifications (SNS/SQS/Lambda)", "Bucket", ["s3:GetBucketNotification"],
                     "OK" if has_any else "NA", "Present" if has_any else "None",
                     "Ensure targets are KMS-encrypted and access policies are strict.")
-    except ClientError:
+    except AWS_READ_ERRORS:
         add_finding(findings, "S3-015", "Notifications (SNS/SQS/Lambda)", "Bucket", ["s3:GetBucketNotification"],
                     "NA", "Cannot read", "Ensure proper permissions and strict target policies.")
 
@@ -374,17 +385,17 @@ def analyze(args):
         c = (page or {}).get("Contents") or []
         if c:
             sample_key = c[0]["Key"]
-    except ClientError:
+    except AWS_READ_ERRORS:
         sample_key = None
     if sample_key:
         try:
             head = s3r.head_object(Bucket=bucket, Key=sample_key)
             sse = head.get("ServerSideEncryption")
-            status = "WARN" if sse == "AES256" else "OK"
+            status = "WARN" if sse == "AES256" else ("OK" if sse in ("aws:kms", "aws:kms:dsse") else "BAD")
             add_finding(findings, "S3-016", "Object encryption (sample)", "Object", ["s3:HeadObject"],
                         status, f"Key={sample_key} ServerSideEncryption={sse}",
                         "Prefer KMS for sensitive objects.")
-        except ClientError as e:
+        except AWS_READ_ERRORS as e:
             add_finding(findings, "S3-016", "Object encryption (sample)", "Object", ["s3:HeadObject"],
                         "NA", f"Cannot read: {e}", "Ensure permissions or supply --sample-prefix.")
     else:
@@ -398,7 +409,7 @@ def analyze(args):
         add_finding(findings, "S3-017", "Policy status (public)", "BucketPolicy", ["s3:GetBucketPolicyStatus"],
                     "BAD" if is_public else "OK", f"IsPublic={is_public}",
                     "Avoid bucket policies that render bucket public.")
-    except ClientError:
+    except AWS_READ_ERRORS:
         add_finding(findings, "S3-017", "Policy status (public)", "BucketPolicy", ["s3:GetBucketPolicyStatus"],
                     "NA", "Cannot read", "Ensure permission; verify policies with Access Analyzer.")
 
@@ -408,6 +419,7 @@ def analyze(args):
 
     meta = {
         "Service": "S3",
+        "AccountId": account_id,
         "Target": bucket,
         "Region": bucket_region or "—",
         "Profile": profile or "default",

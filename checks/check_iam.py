@@ -35,6 +35,7 @@ from aws_common import (
     get_traced_client,
     run_check,
     OK, WARN, BAD, NA,
+    AWS_READ_ERRORS,
 )
 
 # ------------- helpers -------------
@@ -48,7 +49,7 @@ def make_check(code: str, title: str, scope: str, apis: List[str]) -> str:
 
 def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: str,
                 apis: List[str], status_plain: str, details: str, recommendation: str):
-    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA}
+    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA, "UNKNOWN": WARN}
     findings.append({
         "Check": make_check(code, title, scope, apis),
         "Status": icon_map.get(status_plain, NA),
@@ -66,6 +67,8 @@ def statements(doc: Dict[str, Any]):
     return [st]
 
 def action_contains_wildcard(stmt: Dict[str, Any]) -> bool:
+    if str(stmt.get("Effect", "")).lower() != "allow":
+        return False
     act = stmt.get("Action")
     if act is None:
         return False
@@ -78,6 +81,8 @@ def action_contains_wildcard(stmt: Dict[str, Any]) -> bool:
     return False
 
 def resource_contains_wildcard(stmt: Dict[str, Any]) -> bool:
+    if str(stmt.get("Effect", "")).lower() != "allow":
+        return False
     res = stmt.get("Resource")
     if res is None:
         return False
@@ -128,7 +133,7 @@ def analyze(args):
                     "OK" if root_mfa else "BAD",
                     f"AccountMFAEnabled={root_mfa}",
                     "Enable and enforce hardware MFA on the root user.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-001", "Root MFA enabled", "Account", ["iam:GetAccountSummary"],
                     "WARN", f"Cannot read: {e}", "Ensure permissions to read account summary.")
 
@@ -140,7 +145,7 @@ def analyze(args):
                     "BAD" if keys_present else "OK",
                     f"AccountAccessKeysPresent={keys_present}",
                     "Never use root access keys; remove if present.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-014", "Root access keys present", "Account", ["iam:GetAccountSummary"],
                     "WARN", f"Cannot read: {e}", "Ensure permissions.")
 
@@ -159,21 +164,23 @@ def analyze(args):
         add_finding(findings, "IAM-002", "Password policy baseline", "Account", ["iam:GetAccountPasswordPolicy"],
                     status, f"Issues: {', '.join(issues) if issues else 'None'}",
                     "Set length≥12, require U/L/N/S, reuse history≥24, max age≤90 days.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-002", "Password policy baseline", "Account", ["iam:GetAccountPasswordPolicy"],
                     "WARN", f"No policy or cannot read: {e}",
                     "Define a strong account password policy.")
 
     # Collect users
     users: List[Dict[str, Any]] = []
+    users_complete = True
     try:
         paginator = iam.get_paginator("list_users")
         for page in paginator.paginate():
             users.extend(page.get("Users", []))
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         users = []
+        users_complete = False
         add_finding(findings, "IAM-999", "List users failed", "Account", ["iam:ListUsers"],
-                    "WARN", f"Cannot list users: {e}", "Ensure permissions.")
+                    "UNKNOWN", f"Cannot list users: {e}", "Ensure permissions.")
 
     # IAM-003 Users without MFA
     try:
@@ -182,11 +189,11 @@ def analyze(args):
             m = iam.list_mfa_devices(UserName=u["UserName"])
             if not m.get("MFADevices"):
                 without_mfa.append(u["UserName"])
-        status = "OK" if not without_mfa else "WARN"
+        status = "UNKNOWN" if not users_complete else ("OK" if not without_mfa else "WARN")
         add_finding(findings, "IAM-003", "Users without MFA", "Users", ["iam:ListMFADevices"],
                     status, "None" if not without_mfa else f"No MFA: {', '.join(without_mfa)}",
                     "Enforce virtual/hardware MFA for all users.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-003", "Users without MFA", "Users", ["iam:ListMFADevices"],
                     "WARN", f"Cannot evaluate: {e}", "Ensure permissions to list MFA devices.")
 
@@ -200,29 +207,34 @@ def analyze(args):
                 if k.get("CreateDate") and k["CreateDate"] < cutoff:
                     old_keys.append(f"{u['UserName']}:{k['AccessKeyId']}")
         add_finding(findings, "IAM-004", f"Access keys older than {stale_days} days", "Users", ["iam:ListAccessKeys"],
-                    "OK" if not old_keys else "WARN",
+                    "UNKNOWN" if not users_complete else ("OK" if not old_keys else "WARN"),
                     "None" if not old_keys else f"Old keys: {', '.join(old_keys)}",
                     "Rotate or remove stale access keys.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-004", f"Access keys older than {stale_days} days", "Users", ["iam:ListAccessKeys"],
                     "WARN", f"Cannot list: {e}", "Ensure permissions.")
 
     # Collect groups & roles
     groups: List[Dict[str, Any]] = []
+    inventory_complete = users_complete
     try:
         paginator = iam.get_paginator("list_groups")
         for page in paginator.paginate():
             groups.extend(page.get("Groups", []))
-    except ClientError:
-        pass
+    except AWS_READ_ERRORS as exc:
+        inventory_complete = False
+        add_finding(findings, "IAM-999", "List groups failed", "Account", ["iam:ListGroups"],
+                    "UNKNOWN", str(exc), "Restore permissions and rerun IAM checks.")
 
     roles: List[Dict[str, Any]] = []
     try:
         paginator = iam.get_paginator("list_roles")
         for page in paginator.paginate():
             roles.extend(page.get("Roles", []))
-    except ClientError:
-        pass
+    except AWS_READ_ERRORS as exc:
+        inventory_complete = False
+        add_finding(findings, "IAM-999", "List roles failed", "Account", ["iam:ListRoles"],
+                    "UNKNOWN", str(exc), "Restore permissions and rerun IAM checks.")
 
     # Helper to get attached managed policy ARNs
     def _attached_policies(entity_type: str, name: str) -> List[str]:
@@ -243,8 +255,8 @@ def analyze(args):
                 for p in paginator.paginate(RoleName=name):
                     for ap in p.get("AttachedPolicies", []):
                         arns.append(ap.get("PolicyArn"))
-        except ClientError:
-            pass
+        except AWS_READ_ERRORS:
+            raise
         return [a for a in arns if a]
 
     # IAM-010 Admin policies attached
@@ -269,12 +281,12 @@ def analyze(args):
                     admins.append(f"role:{r['RoleName']}")
                     break
         add_finding(findings, "IAM-010", "AdministratorAccess attached", "Users/Groups/Roles",
-                    ["iam:ListAttached*Policies"], "WARN" if admins else "OK",
+                    ["iam:ListAttached*Policies"], "UNKNOWN" if not inventory_complete else ("WARN" if admins else "OK"),
                     "None" if not admins else f"Admin policy on: {', '.join(admins)}",
                     "Replace with least-privilege custom policies.")
     except Exception as e:
         add_finding(findings, "IAM-010", "AdministratorAccess attached", "Users/Groups/Roles",
-                    ["iam:ListAttached*Policies"], "WARN", f"Cannot evaluate: {e}",
+                    ["iam:ListAttached*Policies"], "UNKNOWN", f"Cannot evaluate: {e}",
                     "Ensure IAM permissions to list attached policies.")
 
     # Fetch policy documents (attached managed default versions + inline)
@@ -305,8 +317,8 @@ def analyze(args):
                 for pn in l:
                     d = iam.get_role_policy(RoleName=name, PolicyName=pn).get("PolicyDocument")
                     if d: docs.append(d)
-        except ClientError:
-            pass
+        except AWS_READ_ERRORS:
+            raise
         return docs
 
     # IAM-011 Wildcards in policies
@@ -332,12 +344,12 @@ def analyze(args):
                         break
         uniq = sorted(set(wildcarded))
         add_finding(findings, "IAM-011", "Wildcards in policies", "Users/Groups/Roles",
-                    ["iam:GetPolicyVersion","iam:Get*Policy"], "WARN" if uniq else "OK",
+                    ["iam:GetPolicyVersion","iam:Get*Policy"], "UNKNOWN" if not inventory_complete else ("WARN" if uniq else "OK"),
                     "None" if not uniq else f"Wildcards on: {', '.join(uniq)}",
                     "Replace '*' with explicit actions/resources; add conditions.")
     except Exception as e:
         add_finding(findings, "IAM-011", "Wildcards in policies", "Users/Groups/Roles",
-                    ["iam:GetPolicyVersion","iam:Get*Policy"], "WARN", f"Cannot evaluate: {e}",
+                    ["iam:GetPolicyVersion","iam:Get*Policy"], "UNKNOWN", f"Cannot evaluate: {e}",
                     "Ensure permissions to read policy documents.")
 
     # IAM-012 Unscoped iam:PassRole
@@ -350,12 +362,12 @@ def analyze(args):
                         offenders.append(r["RoleName"])
                         break
         add_finding(findings, "IAM-012", "Unscoped iam:PassRole in policies", "Roles",
-                    ["iam:GetPolicyVersion","iam:GetRolePolicy"], "WARN" if offenders else "OK",
+                    ["iam:GetPolicyVersion","iam:GetRolePolicy"], "UNKNOWN" if not inventory_complete else ("WARN" if offenders else "OK"),
                     "None" if not offenders else f"Unscoped PassRole: {', '.join(offenders)}",
                     "Limit PassRole to explicit role ARNs with conditions.")
     except Exception as e:
         add_finding(findings, "IAM-012", "Unscoped iam:PassRole in policies", "Roles",
-                    ["iam:GetPolicyVersion","iam:GetRolePolicy"], "WARN", f"Cannot evaluate: {e}",
+                    ["iam:GetPolicyVersion","iam:GetRolePolicy"], "UNKNOWN", f"Cannot evaluate: {e}",
                     "Ensure IAM permissions.")
 
     # IAM-013 Unused credentials (> N days)
@@ -374,16 +386,17 @@ def analyze(args):
                 if last and last < cutoff:
                     unused.append(f"ak:{u['UserName']}:{k['AccessKeyId']}")
         add_finding(findings, "IAM-013", f"Unused credentials > {stale_days} days", "Users",
-                    ["iam:GetAccessKeyLastUsed","iam:ListAccessKeys"], "WARN" if unused else "OK",
+                    ["iam:GetAccessKeyLastUsed","iam:ListAccessKeys"], "UNKNOWN" if not users_complete else ("WARN" if unused else "OK"),
                     "None" if not unused else f"Stale: {', '.join(unused)}",
                     "Disable or remove unused credentials; prefer roles.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "IAM-013", "Unused credentials", "Users",
                     ["iam:GetAccessKeyLastUsed","iam:ListAccessKeys"], "WARN", f"Cannot evaluate: {e}",
                     "Ensure permissions.")
 
     meta = {
         "Service": "IAM",
+        "AccountId": account_id,
         "Target": "account",
         "Region": region_hint or "—",
         "Profile": profile or "default",

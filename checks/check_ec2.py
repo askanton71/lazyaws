@@ -57,7 +57,7 @@ def make_check(code: str, title: str, scope: str, apis: List[str]) -> str:
 
 def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: str,
                 apis: List[str], status_plain: str, details: str, recommendation: str):
-    icon = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA}.get(status_plain, NA)
+    icon = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA, "UNKNOWN": WARN}.get(status_plain, NA)
     findings.append({
         "Check": make_check(code, title, scope, apis),
         "Status": icon,
@@ -151,6 +151,7 @@ def analyze(args):
             "Region": region or "—",
             "Profile": profile or "default",
             "TimeUTC": iso_now(),
+            "AccountId": account_id,
         }
         add_finding(
             findings,
@@ -176,6 +177,7 @@ def analyze(args):
             "Region": region or "—",
             "Profile": profile or "default",
             "TimeUTC": iso_now(),
+            "AccountId": account_id,
         }
         add_finding(
             findings,
@@ -208,12 +210,14 @@ def analyze(args):
 
     # Security groups
     sgs = []
+    sg_error = None
     if sg_ids:
         try:
             dsg = ec2.describe_security_groups(GroupIds=sg_ids)
             sgs = dsg.get("SecurityGroups", [])
-        except Exception:
+        except Exception as exc:
             sgs = []
+            sg_error = str(exc)
 
     # EC2-002 Sensitive ports world-open
     exposed = []
@@ -230,8 +234,8 @@ def analyze(args):
                     "Restrict to jump hosts/VPN/allowlists; consider ZTNA/port knocking.")
     else:
         add_finding(findings, "EC2-002", "SG wide-open ingress on sensitive ports ([22, 1433, 1521, 3306, 3389, 5432, 5985, 5986, 6379, 9200, 27017])",
-                    "Instance/SG", ["ec2:DescribeSecurityGroups","ec2:DescribeNetworkInterfaces"], "OK",
-                    "No world-open sensitive ports detected.",
+                    "Instance/SG", ["ec2:DescribeSecurityGroups","ec2:DescribeNetworkInterfaces"], "UNKNOWN" if sg_error else "OK",
+                    f"Cannot read security groups: {sg_error}" if sg_error else "No world-open sensitive ports detected.",
                     "Restrict to jump hosts/VPN/CIDR allowlists; consider ZTNA/port knocking.")
 
     # EC2-003 ALL protocols open
@@ -246,7 +250,7 @@ def analyze(args):
                     "Remove wildcard ingress; enforce least-privilege SG rules.")
     else:
         add_finding(findings, "EC2-003", "SG wide-open ALL ports", "Instance/SG", ["ec2:DescribeSecurityGroups"],
-                    "OK", "No ALL-port world-open rules detected.", "Remove wildcard ingress; enforce least-privilege SG rules.")
+                    "UNKNOWN" if sg_error else "OK", f"Cannot read security groups: {sg_error}" if sg_error else "No ALL-port world-open rules detected.", "Remove wildcard ingress; enforce least-privilege SG rules.")
 
     # EC2-004 Wide egress
     wide_egress = []
@@ -256,8 +260,8 @@ def analyze(args):
                 wide_egress.append(sg.get("GroupId"))
                 break
     add_finding(findings, "EC2-004", "SG wide egress (0.0.0.0/0 or ::/0)", "Instance/SG", ["ec2:DescribeSecurityGroups"],
-                "WARN" if wide_egress else "OK",
-                "At least one SG has wide egress to internet." if wide_egress else "No wide egress rules detected.",
+                "UNKNOWN" if sg_error else ("WARN" if wide_egress else "OK"),
+                f"Cannot read security groups: {sg_error}" if sg_error else ("At least one SG has wide egress to internet." if wide_egress else "No wide egress rules detected."),
                 "Constrain egress to required CIDRs/ports; consider egress proxy/firewall.")
 
     # EC2-006 Public subnet (IGW route)
@@ -340,6 +344,7 @@ def analyze(args):
     if role_name:
         wc = False
         passrole_unscoped = False
+        policy_error = None
         try:
             iamc = get_traced_client(sess, "iam", api_trace, profile, None)
             # managed docs
@@ -385,14 +390,16 @@ def analyze(args):
                         if any(isinstance(a,str) and a.lower()=="iam:passrole" for a in acts):
                             if st.get("Resource") == "*" or (isinstance(st.get("Resource"), list) and any(r == "*" for r in st["Resource"])):
                                 passrole_unscoped = True
-        except Exception:
-            pass
+        except Exception as exc:
+            policy_error = str(exc)
 
         add_finding(findings, "EC2-014", "Role policies contain wildcards", "IAM Role", ["iam:GetPolicyVersion","iam:GetRolePolicy"],
-                    "WARN" if wc else "OK", "Wildcard Action or Resource found." if wc else "No obvious wildcards.",
+                    "UNKNOWN" if policy_error else ("WARN" if wc else "OK"),
+                    f"Cannot read policies: {policy_error}" if policy_error else ("Wildcard Action or Resource found." if wc else "No obvious wildcards."),
                     "Replace '*' with explicit actions/resources; add conditions.")
         add_finding(findings, "EC2-015", "Unscoped iam:PassRole in role policies", "IAM Role", ["iam:GetPolicyVersion","iam:GetRolePolicy"],
-                    "WARN" if passrole_unscoped else "OK", "PassRole appears unscoped." if passrole_unscoped else "PassRole appears scoped.",
+                    "UNKNOWN" if policy_error else ("WARN" if passrole_unscoped else "OK"),
+                    f"Cannot read policies: {policy_error}" if policy_error else ("PassRole appears unscoped." if passrole_unscoped else "PassRole appears scoped."),
                     "Limit PassRole to explicit role ARNs with conditions.")
     else:
         add_finding(findings, "EC2-014", "Role policies contain wildcards", "IAM Role", ["iam:GetPolicyVersion","iam:GetRolePolicy"],
@@ -552,10 +559,10 @@ def analyze(args):
                         "Apply baseline; schedule patch windows & maintenance.")
         else:
             st = lst[0]
-            missing_crit = st.get("MissingCriticalCount", 0) or 0
-            status = "OK" if missing_crit == 0 else "WARN"
+            counters = {key: st[key] for key in ("CriticalNonCompliantCount", "SecurityNonCompliantCount", "MissingCount", "FailedCount") if key in st}
+            status = "UNKNOWN" if not counters else ("WARN" if any(counters.values()) else "OK")
             add_finding(findings, "EC2-041", "Patch compliance", "Instance/SSM", ["ssm:DescribeInstancePatchStates"],
-                        status, f"MissingCriticalCount={missing_crit}",
+                        status, ", ".join(f"{key}={value}" for key, value in counters.items()) or "No compliance counters returned.",
                         "Apply baseline; schedule patch windows & maintenance.")
     except Exception as e:
         add_finding(findings, "EC2-041", "Patch compliance", "Instance/SSM", ["ssm:DescribeInstancePatchStates"],
@@ -623,6 +630,7 @@ def analyze(args):
 
     meta = {
         "Service": "EC2",
+        "AccountId": account_id,
         "Target": instance_id,
         "Region": region or "—",
         "Profile": profile or "default",

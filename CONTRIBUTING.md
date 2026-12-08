@@ -13,7 +13,8 @@ Thanks for your interest!
 ## Development
 - Keep PRs small and focused.
 - Follow project style (PEP8-ish). Add docstrings for public functions.
-- Add/adjust tests if you introduce behavior changes (tests coming soon).
+- Add/adjust tests for behavior changes. Run `python -m unittest discover -s tests -v`.
+- Tests use synthetic responses and botocore Stubber; they do not need AWS credentials.
 
 ## Commit & PR
 - Use clear commit messages (conventional style encouraged).

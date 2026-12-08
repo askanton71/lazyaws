@@ -40,6 +40,7 @@ from aws_common import (
     get_traced_client,
     run_check,
     OK, WARN, BAD, NA,
+    get_account_id, is_missing,
 )
 
 AWS_DISCOVERY_ERRORS = (BotoCoreError, ClientError, EndpointConnectionError)
@@ -56,7 +57,7 @@ def make_check(code: str, title: str, scope: str, apis: List[str]) -> str:
 
 def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: str,
                 apis: List[str], status_plain: str, details: str, recommendation: str):
-    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA}
+    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA, "UNKNOWN": WARN}
     findings.append({
         "Check": make_check(code, title, scope, apis),
         "Status": icon_map.get(status_plain, NA),
@@ -64,6 +65,14 @@ def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: st
         "Details": details,
         "Recommendation": recommendation,
     })
+
+def discovery_error(findings, service, region, exc, missing=()):
+    if is_missing(exc, *missing):
+        return
+    add_finding(findings, "EXPO-ERR", f"{service} discovery incomplete", str(region),
+                [f"{service}:*"], "UNKNOWN", str(exc),
+                "Restore API access and rerun this scope before relying on the inventory.")
+
 
 def any_open_cidr(ip_ranges: List[Dict[str, Any]]) -> bool:
     for r in ip_ranges or []:
@@ -152,8 +161,8 @@ def discover_ec2(sess, api_trace, region, findings):
                                     f"Region={region}", ["ec2:DescribeInstances","ec2:DescribeSecurityGroups"],
                                     "BAD", pr,
                                     "Move instance behind private subnets/Load Balancer; restrict SG ingress; prefer SSM over SSH.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "ec2", region, exc)
 
 def discover_elbv2(sess, api_trace, region, findings):
     try:
@@ -172,14 +181,14 @@ def discover_elbv2(sess, api_trace, region, findings):
                     for lpage in ls_p.paginate(LoadBalancerArn=lb["LoadBalancerArn"]):
                         ports.extend([l.get("Port") for l in lpage.get("Listeners", []) if l.get("Port")])
                     ports = sorted(set([p for p in ports if p is not None]))
-                except AWS_DISCOVERY_ERRORS:
-                    pass
+                except AWS_DISCOVERY_ERRORS as exc:
+                    discovery_error(findings, "elbv2", region, exc)
                 det = f"{lbtype.upper()} {name} вЂ” {dns} вЂ” ports: {','.join(map(str,ports)) if ports else 'unknown'}"
                 add_finding(findings, "EXPO-ELB", "Internet-facing ELBv2", f"Region={region}",
                             ["elbv2:DescribeLoadBalancers","elbv2:DescribeListeners"],
                             "BAD", det, "Consider internal scheme or place behind WAF/CloudFront; restrict upstreams.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "elbv2", region, exc)
 
 def discover_elb_classic(sess, api_trace, region, findings):
     try:
@@ -200,8 +209,8 @@ def discover_elb_classic(sess, api_trace, region, findings):
                 add_finding(findings, "EXPO-ELB", "Internet-facing Classic ELB", f"Region={region}",
                             ["elb:DescribeLoadBalancers"],
                             "BAD", det, "Consider internal scheme / ALB + WAF; restrict exposure.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "elb", region, exc)
 
 def discover_apigw_v1(sess, api_trace, region, findings):
     try:
@@ -219,16 +228,16 @@ def discover_apigw_v1(sess, api_trace, region, findings):
                     sts = apigw.get_stages(restApiId=api["id"]).get("item", [])
                     if sts:
                         stage = sts[0].get("stageName")
-                except AWS_DISCOVERY_ERRORS:
-                    pass
+                except AWS_DISCOVERY_ERRORS as exc:
+                    discovery_error(findings, "apigateway", region, exc)
                 if stage:
                     url = f"{url}/{stage}"
                 det = f"{api.get('name','(no-name)')} вЂ” {url} (types={','.join(types) or 'default'})"
                 add_finding(findings, "EXPO-APIGW", "API Gateway (REST) public endpoint", f"Region={region}",
                             ["apigateway:GetRestApis","apigateway:GetStages"],
                             "BAD", det, "Use PRIVATE endpoints/VPC links or WAF; require AuthN/AuthZ.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "apigateway", region, exc)
 
 def discover_apigw_v2(sess, api_trace, region, findings):
     try:
@@ -245,8 +254,8 @@ def discover_apigw_v2(sess, api_trace, region, findings):
                     add_finding(findings, "EXPO-APIGW", "API Gateway v2 public endpoint", f"Region={region}",
                                 ["apigatewayv2:GetApis"], "BAD", det,
                                 "Disable default endpoint or protect with WAF/Auth; use private integration if possible.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "apigatewayv2", region, exc)
 
 def discover_s3(sess, api_trace, findings):
     try:
@@ -258,27 +267,27 @@ def discover_s3(sess, api_trace, findings):
             try:
                 st = s3.get_bucket_policy_status(Bucket=name)
                 is_public = bool(st.get("PolicyStatus", {}).get("IsPublic"))
-            except AWS_DISCOVERY_ERRORS:
-                pass
+            except AWS_DISCOVERY_ERRORS as exc:
+                discovery_error(findings, "s3", name, exc, ("NoSuchBucketPolicy",))
             website = False
             try:
                 s3.get_bucket_website(Bucket=name)
                 website = True
-            except AWS_DISCOVERY_ERRORS:
-                pass
+            except AWS_DISCOVERY_ERRORS as exc:
+                discovery_error(findings, "s3", name, exc, ("NoSuchWebsiteConfiguration",))
             pab = {}
             try:
                 pab = s3.get_public_access_block(Bucket=name).get("PublicAccessBlockConfiguration", {})
-            except AWS_DISCOVERY_ERRORS:
-                pass
+            except AWS_DISCOVERY_ERRORS as exc:
+                discovery_error(findings, "s3", name, exc, ("NoSuchPublicAccessBlockConfiguration",))
 
             if is_public or website:
                 det = f"{name} вЂ” public={is_public} website={'enabled' if website else 'no'} PAB={pab or 'n/a'}"
                 add_finding(findings, "EXPO-S3", "S3 bucket publicly reachable", "Global",
                             ["s3:ListBuckets","s3:GetBucketPolicyStatus","s3:GetBucketWebsite","s3:GetPublicAccessBlock"],
                             "BAD", det, "Block public access, remove public policies/ACLs, disable Website (or front with CloudFront+OAC).")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "s3", "Global", exc)
 
 def discover_rds(sess, api_trace, region, findings):
     try:
@@ -313,8 +322,8 @@ def discover_rds(sess, api_trace, region, findings):
                     add_finding(findings, "EXPO-RDS", "RDS publicly reachable", f"Region={region}",
                                 ["rds:DescribeDBInstances","ec2:DescribeSecurityGroups"],
                                 "BAD", det, "Disable PubliclyAccessible or restrict SGs to allowlists/VPN; prefer private subnets.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "rds", region, exc)
 
 def discover_opensearch(sess, api_trace, region, findings):
     # OpenSearch (new)
@@ -334,8 +343,8 @@ def discover_opensearch(sess, api_trace, region, findings):
                             ["opensearch:ListDomainNames","opensearch:DescribeDomain"],
                             "BAD", det, "Place domain inside VPC and restrict access (SG/ACL/WAF).")
         return
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "opensearch", region, exc)
     # Legacy Elasticsearch (es)
     try:
         es = get_traced_client(sess, "es", api_trace, None, region)
@@ -352,8 +361,8 @@ def discover_opensearch(sess, api_trace, region, findings):
                 add_finding(findings, "EXPO-OS", "Elasticsearch public endpoint", f"Region={region}",
                             ["es:ListDomainNames","es:DescribeElasticsearchDomain"],
                             "BAD", det, "Place domain inside VPC and restrict access (SG/ACL/WAF).")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "es", region, exc)
 
 def discover_redshift(sess, api_trace, region, findings):
     try:
@@ -367,8 +376,8 @@ def discover_redshift(sess, api_trace, region, findings):
                     add_finding(findings, "EXPO-RED", "Redshift publicly reachable", f"Region={region}",
                                 ["redshift:DescribeClusters"], "BAD", det,
                                 "Disable PubliclyAccessible and restrict SG; prefer private subnets.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "redshift", region, exc)
 
 def discover_eks(sess, api_trace, region, findings):
     try:
@@ -384,8 +393,8 @@ def discover_eks(sess, api_trace, region, findings):
                     add_finding(findings, "EXPO-EKS", "EKS public API endpoint", f"Region={region}",
                                 ["eks:ListClusters","eks:DescribeCluster"],
                                 "BAD", det, "Disable public access or restrict CIDRs; use private endpoint/VPN/bastion.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "eks", region, exc)
 
 def discover_apprunner(sess, api_trace, region, findings):
     """
@@ -404,9 +413,10 @@ def discover_apprunner(sess, api_trace, region, findings):
                 arn = s.get("ServiceArn")
                 try:
                     d = ar.describe_service(ServiceArn=arn).get("Service", {})
-                except AWS_DISCOVERY_ERRORS:
+                except AWS_DISCOVERY_ERRORS as exc:
+                    discovery_error(findings, "apprunner", region, exc)
                     continue
-                ingress = (d.get("IngressConfiguration") or {}).get("IsPubliclyAccessible")
+                ingress = ((d.get("NetworkConfiguration") or {}).get("IngressConfiguration") or {}).get("IsPubliclyAccessible")
                 if ingress:
                     url = d.get("ServiceUrl")
                     det = f"{d.get('ServiceName')} вЂ” {url}"
@@ -416,8 +426,8 @@ def discover_apprunner(sess, api_trace, region, findings):
             next_token = resp.get("NextToken")
             if not next_token:
                 break
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "apprunner", region, exc)
 
 def discover_cloudfront(sess, api_trace, findings):
     try:
@@ -433,8 +443,8 @@ def discover_cloudfront(sess, api_trace, findings):
                     add_finding(findings, "EXPO-CF", "CloudFront distribution (public edge)", "Global",
                                 ["cloudfront:ListDistributions"], "BAD", det,
                                 "Ensure auth/WAF/OAC as needed; limit origins' public exposure.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "cloudfront", "Global", exc)
 
 def discover_global_accelerator(sess, api_trace, findings):
     try:
@@ -447,8 +457,8 @@ def discover_global_accelerator(sess, api_trace, findings):
                     add_finding(findings, "EXPO-GA", "Global Accelerator (public entry)", "Global",
                                 ["globalaccelerator:ListAccelerators"], "BAD", det,
                                 "Ensure front-door protections (WAF) and restrict backends.")
-    except AWS_DISCOVERY_ERRORS:
-        pass
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "globalaccelerator", "Global", exc)
 
 def discover_msk(sess, api_trace, region, findings):
     # MSK clusters
@@ -460,15 +470,15 @@ def discover_msk(sess, api_trace, region, findings):
                 arn = c.get("ClusterArn")
                 try:
                     bb = msk.get_bootstrap_brokers(ClusterArn=arn)
-                    if any(k.startswith("Public") for k in bb.keys()):
+                    if any(k.startswith("BootstrapBrokerStringPublic") and value for k, value in bb.items()):
                         det = f"{c.get('ClusterName')} вЂ” has public bootstrap brokers"
                         add_finding(findings, "EXPO-MSK", "MSK public bootstrap brokers", f"Region={region}",
                                     ["kafka:ListClusters","kafka:GetBootstrapBrokers"],
                                     "BAD", det, "Disable public access; use private connectivity.")
-                except AWS_DISCOVERY_ERRORS:
-                    pass
-    except AWS_DISCOVERY_ERRORS:
-        pass
+                except AWS_DISCOVERY_ERRORS as exc:
+                    discovery_error(findings, "kafka", region, exc)
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "kafka", region, exc)
     # MSK v2
     try:
         msk = get_traced_client(sess, "kafka", api_trace, None, region)
@@ -478,15 +488,15 @@ def discover_msk(sess, api_trace, region, findings):
                 arn = c.get("ClusterArn")
                 try:
                     bb = msk.get_bootstrap_brokers(ClusterArn=arn)
-                    if any(k.startswith("Public") for k in bb.keys()):
+                    if any(k.startswith("BootstrapBrokerStringPublic") and value for k, value in bb.items()):
                         det = f"{c.get('ClusterName')} вЂ” has public bootstrap brokers"
                         add_finding(findings, "EXPO-MSK", "MSK (v2) public bootstrap brokers", f"Region={region}",
                                     ["kafka:ListClustersV2","kafka:GetBootstrapBrokers"],
                                     "BAD", det, "Disable public access; use private connectivity.")
-                except AWS_DISCOVERY_ERRORS:
-                    pass
-    except AWS_DISCOVERY_ERRORS:
-        pass
+                except AWS_DISCOVERY_ERRORS as exc:
+                    discovery_error(findings, "kafka", region, exc)
+    except AWS_DISCOVERY_ERRORS as exc:
+        discovery_error(findings, "kafka", region, exc)
 
 # ---------------- main analyze ----------------
 
@@ -496,11 +506,14 @@ def analyze(args):
 
     api_trace: List[Dict[str, Any]] = []
     sess = get_session(profile, None)
+    account_id = get_account_id(sess, api_trace, profile)
 
     # Use EC2 region list as a broad superset for most services
     all_regions = sess.get_available_regions("ec2") or []
     if region_arg != "all":
-        all_regions = [region_arg] if region_arg in all_regions else []
+        if region_arg not in all_regions:
+            raise ValueError(f"Unknown AWS region: {region_arg}")
+        all_regions = [region_arg]
 
     findings: List[Dict[str, Any]] = []
 
@@ -534,6 +547,8 @@ def analyze(args):
         "Region": "all" if region_arg == "all" else region_arg,
         "Profile": profile or "default",
         "TimeUTC": iso_now(),
+        "AccountId": account_id,
+        "Complete": not any(f["StatusPlain"] == "UNKNOWN" for f in findings),
     }
     aux = {"api_trace": api_trace}
     return meta, findings, aux

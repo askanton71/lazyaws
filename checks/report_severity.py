@@ -15,6 +15,8 @@ def _normalize_outcome_from_value(v: str) -> str:
     s = strip_ansi(v).strip().lower()
     if not s:
         return ""
+    if s in ("unknown", "incomplete", "not evaluated"):
+        return "UNKNOWN"
     # common icons
     if s in ("✓", "ok", "pass", "passed", "success"):
         return "OK"
@@ -146,11 +148,13 @@ BASE_SEVERITY: Dict[str, str] = {
 def infer_check_code(check_text: str) -> str:
     if not check_text:
         return "GEN-000"
-    m = re.match(r'^\s*([A-Z]{2,12}-[A-Z0-9]{2,6})\b', str(check_text).strip())
+    m = re.match(r'^\s*([A-Z][A-Z0-9]{1,11}-[A-Z0-9]{2,6})\b', str(check_text).strip())
     return m.group(1) if m else "GEN-000"
 
 def severity_for(code: str, finding: dict) -> str:
     outcome = get_outcome(finding)
+    if outcome == "UNKNOWN":
+        return "Unknown"
     if outcome in ("OK",):
         return "OK"
     if outcome in ("N/A", "INFO"):

@@ -43,7 +43,7 @@ aws configure
 git clone https://github.com/askanton71/lazyaws.git
 cd lazyaws
 
-# Recommended: Python 3.9+
+# Python 3.10+ (3.12 or newer recommended)
 python3 -m venv .venv
 source .venv/bin/activate
 
@@ -71,17 +71,52 @@ lazyaws> use report
 lazyaws (report)> run   # builds Reports/LazyAWS_Report.xlsx
 ```
 
+Windows PowerShell setup:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python .\runner.py
+```
+
+Run all modules and then build the report inside the LazyAWS console:
+
+```text
+setg profile pentest
+use iam
+run
+use s3
+runall
+use ec2
+runall
+use lambda
+runall
+use exposure
+runall
+use report
+run
+quit
+```
+
+Stay in the virtual environment while running checks and generating reports.
+EC2 and Lambda `runall` enumerate all regions. Their direct scripts inspect one
+resource in one actual region; `--region all` is supported directly by Exposure.
+
 Headless (CLI) examples:
 
 ```bash
 # Single bucket
 python checks/check_s3.py --bucket my-bucket --profile pentest --region eu-west-1
 
-# All functions (module handles regions)
-python checks/check_lambda.py --profile pentest --region all
+# One function
+python checks/check_lambda.py --function-name my-function --profile pentest --region eu-west-1
 
-# All instances across regions
-python checks/check_ec2.py --profile pentest --region all
+# One instance (the first in the region when --instance-id is omitted)
+python checks/check_ec2.py --instance-id i-0123456789abcdef0 --profile pentest --region eu-west-1
+
+# Internet exposure across regions
+python checks/check_exposure.py --profile pentest --region all
 
 # Build Excel from existing RawData/*.json
 python checks/check_report.py --out Reports/LazyAWS_Report.xlsx
@@ -113,7 +148,7 @@ lazyaws/
 
 ## 📦 Requirements
 
-- Python **3.9+**
+- Python **3.10+** (3.12 or newer recommended)
 - AWS credentials with required read permissions (e.g. via `~/.aws/credentials` profile).
 - Packages:
   - `boto3`
@@ -126,19 +161,42 @@ Install via:
 pip install -r requirements.txt
 ```
 
-`requirements.txt` includes pinned minimums to keep compatibility.
+`requirements.txt` loads the tested versions in `requirements.lock`, including transitive dependencies.
+
+Run offline regression tests without AWS credentials:
+
+```powershell
+python -m unittest discover -s tests -v
+```
 
 ---
 
 ## 🧪 How it works
 
 - Each module gathers metadata via `boto3` and writes a **normalized JSON** file into `RawData/`:
-  - `Meta` / `meta`: `Service`, `Target` (resource), `Region`, `Profile`, `TimeUTC`
+  - `Meta` / `meta`: `Service`, `Target` (resource), `AccountId`, `Region`, `Profile`, `TimeUTC`
   - `Findings` / `findings`: list of checks with `Check`, `Status`/`StatusPlain`, `Details`, `Recommendation`
   - `Aux.api_trace` / `api_trace`: ordered list of API calls with **CLI request/response** strings (or synthesized from params)
 - The `report` module reads all `RawData/*.json`, normalizes status and severity, and builds per-service sheets:
   - Columns: **Resource | Region | Profile | Time (UTC) | Check | Status | Details | Recommendation | CLI request(s) | CLI response(s)**
-  - Only **failed** (`WARN`/`BAD`) findings are listed by default (OK/N/A are suppressed).
+  - Failed (`WARN`/`BAD`) and incomplete (`UNKNOWN`) findings are listed by default (OK/N/A are suppressed).
+
+`UNKNOWN` means an API call failed or the check could not be completed. It is not
+a passed check or a confirmed vulnerability. Exposure marks its metadata
+`Complete=false` when discovery is incomplete; `runall` saves discovery failures
+as Coverage artifacts so they remain visible in Excel.
+
+Artifact filenames include account, profile, region and full target identity.
+Repeated checks of the same identity replace its latest result atomically. If the
+account identity cannot be read, each run gets a unique filename to avoid data loss.
+Before the first scan after upgrading, move old `RawData/*.json` files to an archive
+outside `RawData` to avoid mixing historical and current findings. Lost overwritten
+results require a new scan.
+
+Saved traces redact environment variable values, credentials, EC2 User Data and
+signed download URLs. Report generation also redacts these fields in legacy JSON
+traces, but does not modify the original files. Runtime lifecycle dates are maintained
+in `kb/runtime_support.py`; unrecognized runtimes are marked `UNKNOWN`.
 
 > If you want to include OK/N/A rows as well, you can extend `checks/check_report.py` to skip the outcome filter.
 
@@ -167,8 +225,8 @@ pip install -r requirements.txt
 - Root MFA; root access keys
 - Admin* attachments; wildcards in policies
 - Password policy, key age, inactive users
-- Unscoped PassRole; lax AssumeRole trust
-- Console users w/o MFA; Access Analyzer findings
+- Unscoped PassRole in role policies
+- Users without MFA (including users without console access)
 
 ### Lambda
 - Public Function URLs, env secrets, reserved concurrency

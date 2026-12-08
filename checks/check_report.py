@@ -17,6 +17,7 @@ import glob
 import json
 import re
 import sys
+from fnmatch import fnmatchcase
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -29,10 +30,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from aws_common import redact_data
+
 # prefer package-relative import
 try:
     from .report_severity import infer_check_code, severity_for, get_outcome, strip_ansi
-except Exception:
+except ImportError:
     from report_severity import infer_check_code, severity_for, get_outcome, strip_ansi  # type: ignore
 
 # -------------------- utils --------------------
@@ -50,9 +53,15 @@ def load_json_files() -> List[Tuple[str, Dict[str, Any]]]:
     for p in files:
         try:
             with open(p, "r", encoding="utf-8") as f:
-                out.append((p, json.load(f)))
-        except Exception:
-            continue
+                data = json.load(f)
+            if not isinstance(data, dict):
+                raise ValueError("Expected a JSON object")
+            if str(get_meta(data).get("Service", "")).lower() != "report":
+                out.append((p, redact_data(data)))
+        except (OSError, ValueError) as exc:
+            out.append((p, {"Meta": {"Service": "Coverage", "Target": Path(p).name},
+                "Findings": [{"Check": "REPORT-ERR Unreadable source artifact", "StatusPlain": "UNKNOWN",
+                              "Details": str(exc), "Recommendation": "Regenerate the source artifact."}]}))
     return out
 
 def get_findings(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -113,7 +122,7 @@ def extract_api_list_from_check(check_text: str) -> List[str]:
         if ":" in t:
             svc, op = t.split(":", 1)
             op = re.sub(r"\(.*?\)", "", op)
-            norm.append(f"{svc.lower()}:{op}")
+            norm.append(f"{svc}:{op}".lower())
         else:
             t = re.sub(r"\(.*?\)", "", t)
             norm.append(t.lower())
@@ -140,6 +149,7 @@ def render_cli_from_trace_item(item: Dict[str, Any]) -> Tuple[str, str]:
     Also support 'request_str'/'response_str' overrides.
     Else synthesize from service/operation/request.
     """
+    item = redact_data(item)
     if item.get("cli_request") or item.get("cli_response"):
         return (
             strip_ansi(str(item.get("cli_request", "")).strip()),
@@ -180,14 +190,14 @@ def render_cli_from_trace_item(item: Dict[str, Any]) -> Tuple[str, str]:
 def filter_trace_by_api(check_text: str, api_trace: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     wanted = set(extract_api_list_from_check(check_text))
     if not wanted:
-        return api_trace
+        return []
     out = []
     for it in api_trace:
         svc = str(it.get("service", "")).lower()
         op = str(it.get("operation", ""))
-        if f"{svc}:{op}".lower() in wanted:
+        if any(fnmatchcase(f"{svc}:{op}".lower(), pattern) for pattern in wanted):
             out.append(it)
-    return out or api_trace
+    return out
 
 def join_multiline(items: List[str], limit: int = 10) -> str:
     if not items:
@@ -199,7 +209,7 @@ def join_multiline(items: List[str], limit: int = 10) -> str:
     return text
 
 SEV_COLORS = {
-    "Critical": "FF3D3D","High":"FF9900","Medium":"FFC000","Low":"92D050","OK":"A9D08E","N/A":"D0CECE",
+    "Critical": "FF3D3D","High":"FF9900","Medium":"FFC000","Low":"92D050","OK":"A9D08E","N/A":"D0CECE","Unknown":"D0CECE",
 }
 
 def style_sheet(ws):
@@ -210,7 +220,7 @@ def style_sheet(ws):
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
     widths = {
         1: 32, 2: 16, 3: 16, 4: 24, 5: 45, 6: 12,
-        7: 60, 8: 50, 9: 60, 10: 60,
+        7: 60, 8: 50, 9: 60, 10: 60, 11: 18,
     }
     for col, w in widths.items():
         ws.column_dimensions[get_column_letter(col)].width = w
@@ -228,11 +238,14 @@ def build_sheet(wb: Workbook, title: str, docs: List[Tuple[str, Dict[str, Any]]]
     ws.append([
         "Resource", "Region", "Profile", "Time (UTC)", "Check", "Status",
         "Details", "Recommendation", "CLI request(s)", "CLI response(s)",
+        "Account",
     ])
     style_sheet(ws)
     rows_written = 0
+    completed_checks = 0
 
     for _, doc in docs:
+        doc = redact_data(doc)
         meta = get_meta(doc)
         findings = get_findings(doc)
         trace = api_trace_from_json(doc)
@@ -241,6 +254,8 @@ def build_sheet(wb: Workbook, title: str, docs: List[Tuple[str, Dict[str, Any]]]
 
         for f in findings:
             outcome = get_outcome(f)  # normalized OK/WARN/BAD/N/A
+            if outcome in ("OK", "WARN", "BAD"):
+                completed_checks += 1
             if outcome in ("OK","N/A","INFO",""):
                 continue  # show only failed/problematic
 
@@ -266,27 +281,33 @@ def build_sheet(wb: Workbook, title: str, docs: List[Tuple[str, Dict[str, Any]]]
                 strip_ansi(f.get("Recommendation", "") or f.get("recommendation","")),
                 join_multiline(reqs, 8),
                 join_multiline(ress, 8),
+                meta.get("AccountId", "unknown"),
             ])
             apply_severity_fill(ws.cell(row=ws.max_row, column=6), severity)
-            for c in range(1, 11):
-                ws.cell(row=ws.max_row, column=c).alignment = Alignment(wrap_text=True, vertical="top")
+            for c in range(1, 12):
+                cell = ws.cell(row=ws.max_row, column=c)
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
             rows_written += 1
 
     if rows_written == 0:
-        ws.append(["(no failed findings in source data)", "", "", "", "", "OK", "", "", "", ""])
-        apply_severity_fill(ws.cell(row=ws.max_row, column=6), "OK")
+        status = "OK" if completed_checks else "Unknown"
+        ws.append(["(no failed findings in completed checks)" if completed_checks else "(no completed checks in source data)",
+                   "", "", "", "", status, "", "", "", "", ""])
+        apply_severity_fill(ws.cell(row=ws.max_row, column=6), status)
     return rows_written
 
 def build_summary_sheet(wb: Workbook, message: str):
     ws = wb.create_sheet("Summary")
     ws.append(["Status", "Details"])
-    ws.append(["OK", message])
+    ws.append(["Unknown", message])
     ws.column_dimensions["A"].width = 16
     ws.column_dimensions["B"].width = 80
     for cell in ws[1]:
         cell.font = Font(bold=True)
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    apply_severity_fill(ws.cell(row=2, column=1), "OK")
+    apply_severity_fill(ws.cell(row=2, column=1), "Unknown")
     ws.cell(row=2, column=2).alignment = Alignment(wrap_text=True, vertical="top")
 
 # -------------------- main/report --------------------
@@ -339,9 +360,5 @@ if __name__ == "__main__":
     ap.add_argument("--profile", default=None, help="(for header only)")
     ap.add_argument("--region", default=None, help="(unused; header only)")
     args = ap.parse_args()
-    try:
-        from aws_common import run_check
-        run_check(analyze, args)
-    except Exception:
-        meta, findings, aux = analyze(args)
-        print(json.dumps({"Meta": meta, "Findings": findings, "Aux": aux}, indent=2))
+    from aws_common import run_check
+    run_check(analyze, args)

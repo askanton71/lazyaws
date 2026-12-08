@@ -17,13 +17,20 @@ import re
 import json
 import textwrap
 import shutil
+import hashlib
+import shlex
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Callable
 
 import boto3
 from botocore.config import Config
+from botocore.paginate import Paginator
 from botocore.exceptions import BotoCoreError, ClientError
+
+AWS_READ_ERRORS = (BotoCoreError, ClientError)
 
 # ------------------------------ UI constants ------------------------------
 
@@ -83,6 +90,44 @@ def get_session(profile: Optional[str] = None, region: Optional[str] = None):
         return boto3.Session(profile_name=profile, region_name=region)
     return boto3.Session(region_name=region)
 
+
+def get_account_id(session, api_trace: list, profile=None):
+    try:
+        return get_traced_client(session, "sts", api_trace, profile).get_caller_identity().get("Account")
+    except (BotoCoreError, ClientError):
+        return None
+
+
+def is_missing(exc, *codes):
+    return isinstance(exc, ClientError) and exc.response.get("Error", {}).get("Code") in codes
+
+
+_SENSITIVE_KEY = re.compile(r"secret|password|token|private.?key|access.?key|authorization|credential", re.I)
+
+
+def redact_data(value, key=""):
+    """Keep evidence metadata while removing credentials and executable payloads."""
+    if key.lower() == "variables" and isinstance(value, dict):
+        return {name: "[REDACTED]" for name in value}
+    if _SENSITIVE_KEY.search(key) or key.lower() == "userdata":
+        return "[REDACTED]"
+    if isinstance(value, dict):
+        return {k: redact_data(v, str(k)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_data(v) for v in value]
+    if isinstance(value, str):
+        if key in ("cli_response", "response_str", "aws_cli_output"):
+            try:
+                return safe_json_dumps(redact_data(json.loads(value)))
+            except (ValueError, TypeError):
+                pass
+        if "X-Amz-Signature=" in value or "X-Amz-Security-Token=" in value:
+            return "[REDACTED signed URL]"
+        value = re.sub(r"(?:AKIA|ASIA)[A-Z0-9]{16}", "[REDACTED]", value)
+        value = re.sub(r"-----BEGIN[ A-Z]*PRIVATE KEY-----.*?-----END[ A-Z]*PRIVATE KEY-----",
+                       "[REDACTED private key]", value, flags=re.S)
+    return value
+
 # ---------- CLI helpers for tracing ----------
 
 _CAMEL_BOUNDARY = re.compile(r"(?<!^)(?=[A-Z])")
@@ -117,6 +162,7 @@ def push_trace(trace_list: list, service: str, operation: str, request_cli: str,
     Append CLI-like request/response to a shared trace list.
     - response may be dict/list/str; we stringify safely.
     """
+    response = redact_data(response)
     try:
         if not isinstance(response, str):
             resp_str = json.dumps(response, ensure_ascii=False, indent=2, default=str)
@@ -129,7 +175,7 @@ def push_trace(trace_list: list, service: str, operation: str, request_cli: str,
         "service": service,
         "operation": operation,
         "api": f"{service}:{operation}",
-        "cli_request": request_cli,
+        "cli_request": redact_data(request_cli),
         "cli_response": resp_str,
     })
 
@@ -149,30 +195,41 @@ class _TracedClientProxy:
         if not callable(orig):
             return orig
 
-        # boto method name is snake_case of API, e.g., describe_instances -> DescribeInstances
-        op_api = "".join([p.capitalize() for p in name.split("_")])
+        operations = self._client.meta.method_to_api_mapping
+        if name not in operations:
+            return orig
+        op_api = operations[name]
         op_cli = name.replace("_", "-")
 
         def wrapper(*args, **kwargs):
             # args (positional) рідко використовуються; намагаємось логувати kwargs
-            cli_args = _format_cli_args(kwargs)
+            cli_args = "--cli-input-json " + shlex.quote(json.dumps(redact_data(kwargs), default=str))
             region_part = f" --region {self._region}" if self._region else ""
-            cmd = f"aws {self._service} {op_cli} {cli_args}{region_part} --profile {self._profile}".strip()
+            cmd = f"aws {self._service} {op_cli} {cli_args}{region_part} --profile {shlex.quote(self._profile)}".strip()
             try:
                 resp = orig(*args, **kwargs)
                 push_trace(self._trace, self._service, op_api, cmd, resp)
                 return resp
             except Exception as e:
                 push_trace(self._trace, self._service, op_api, cmd, f"ERROR: {e}")
+                self._trace[-1]["error"] = True
+                self._trace[-1]["error_code"] = (e.response.get("Error", {}).get("Code")
+                                                if isinstance(e, ClientError) else type(e).__name__)
                 raise
         return wrapper
+
+    def get_paginator(self, operation_name):
+        original = self._client.get_paginator(operation_name)
+        # Reuse botocore's pagination model with the traced API method for every page.
+        return Paginator(getattr(self, operation_name), original._pagination_cfg, original._model)
 
 def get_traced_client(session, service: str, api_trace: list, profile: Optional[str] = None, region: Optional[str] = None):
     client_kwargs = {"config": DEFAULT_CLIENT_CONFIG}
     if region:
         client_kwargs["region_name"] = region
     client = session.client(service, **client_kwargs)
-    return _TracedClientProxy(client, service, api_trace, profile, region)
+    return _TracedClientProxy(client, service, api_trace,
+                              profile or session.profile_name, region or client.meta.region_name)
 
 # ------------------------------ ASCII table ------------------------------
 
@@ -238,11 +295,13 @@ def _status_plain(f: Dict[str, Any]) -> str:
     if "StatusPlain" in f and isinstance(f["StatusPlain"], str):
         return f["StatusPlain"].upper()
     icon = strip_ansi(f.get("Status", ""))
+    if icon.upper() in ("OK", "WARN", "BAD", "NA", "UNKNOWN"):
+        return icon.upper()
     icon_map = { "✓": "OK", "!": "WARN", "✗": "BAD", "—": "NA", "-": "NA" }
     for ch, val in icon_map.items():
         if ch in icon:
             return val
-    return "OK"
+    return "UNKNOWN"
 
 def _header_meta(meta: Dict[str, Any]) -> str:
     svc = meta.get("Service", "Unknown")
@@ -257,14 +316,27 @@ def _save_record(service: str, target: str, record: Dict[str, Any]) -> Path:
     RAW_DIR.mkdir(parents=True, exist_ok=True)
     safe_service = sanitize_target(service).lower()
     safe_target  = sanitize_target(target)
+    meta = record.get("Meta") or record.get("meta") or {}
     if safe_service == "report":
         fname = f"{safe_service}_excel.json"
-    elif safe_service == "iam" and safe_target in ("none","—",""):
-        fname = f"{safe_service}_account.json"
     else:
-        fname = f"{safe_service}_{safe_target}.json"
+        identity = [service, meta.get("AccountId"), meta.get("Profile"), meta.get("Region"), target]
+        if not meta.get("AccountId"):
+            identity.append(uuid.uuid4().hex)
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+        account = sanitize_target(meta.get("AccountId") or "unknown")
+        region = sanitize_target(meta.get("Region") or "global")
+        fname = f"{safe_service}_{account}_{region}_{safe_target[:80]}_{digest}.json"
     out = RAW_DIR / fname
-    out.write_text(safe_json_dumps(record), encoding="utf-8")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=RAW_DIR, delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(safe_json_dumps(redact_data(record)))
+        os.replace(temporary, out)
+    finally:
+        if temporary and temporary.exists():
+            temporary.unlink()
     return out
 
 def run_check(fn, args):
@@ -272,12 +344,42 @@ def run_check(fn, args):
 
     if not isinstance(findings, list):
         findings = []
+    findings = [dict(f, StatusPlain=_status_plain(f)) for f in findings]
+    api_trace = aux.get("api_trace", []) if isinstance(aux, dict) else []
+    expected_absence = {
+        "GetFunctionUrlConfig": {"ResourceNotFoundException"},
+        "GetPolicy": {"ResourceNotFoundException"},
+        "GetFunctionEventInvokeConfig": {"ResourceNotFoundException"},
+        "GetLayerVersionPolicy": {"ResourceNotFoundException"},
+        "GetBucketPolicy": {"NoSuchBucketPolicy"},
+        "GetBucketPolicyStatus": {"NoSuchBucketPolicy"},
+        "GetBucketWebsite": {"NoSuchWebsiteConfiguration"},
+        "GetBucketCors": {"NoSuchCORSConfiguration"},
+        "GetBucketReplication": {"ReplicationConfigurationNotFoundError"},
+        "GetBucketLifecycleConfiguration": {"NoSuchLifecycleConfiguration"},
+        "GetBucketOwnershipControls": {"OwnershipControlsNotFoundError"},
+        "GetBucketEncryption": {"ServerSideEncryptionConfigurationNotFoundError"},
+        "GetPublicAccessBlock": {"NoSuchPublicAccessBlockConfiguration"},
+        "GetAccountPasswordPolicy": {"NoSuchEntity"},
+    }
+    for item in api_trace:
+        if not item.get("error") or item.get("error_code") in expected_absence.get(item.get("operation"), set()):
+            continue
+        service = item.get("service", "unknown")
+        api = f"{service}:{item.get('operation', 'unknown')}"
+        if any(f["StatusPlain"] == "UNKNOWN" and (api.lower() in f.get("Check", "").lower() or
+               f"{service}:*" in f.get("Check", "").lower()) for f in findings):
+            continue
+        findings.append({"Check": f"SCAN-ERR API coverage incomplete\nAPI: {api}", "Status": WARN,
+                         "StatusPlain": "UNKNOWN", "Details": item.get("cli_response", "API call failed"),
+                         "Recommendation": "Restore API access and repeat this check."})
+    meta = dict(meta, Complete=not any(f["StatusPlain"] == "UNKNOWN" for f in findings))
 
     rows: List[Dict[str, str]] = []
     for f in findings:
         rows.append({
             "Check": f.get("Check",""),
-            "Status": f.get("Status", OK),
+            "Status": "UNKNOWN" if _status_plain(f) == "UNKNOWN" else f.get("Status", OK),
             "Details": f.get("Details",""),
             "Recommendation": f.get("Recommendation",""),
         })
@@ -287,23 +389,19 @@ def run_check(fn, args):
     if table:
         print(table)
 
-    api_trace = []
-    if isinstance(aux, dict):
-        api_trace = aux.get("api_trace") or []
-
     failed = []
     for f in findings:
         sp = _status_plain(f)
         ff = dict(f)
         ff["StatusPlain"] = sp
-        if sp in ("WARN","BAD"):
+        if sp in ("WARN","BAD","UNKNOWN"):
             failed.append(ff)
 
     record = {
         "Meta": meta,
         "Findings": findings,
         "FailedFindings": failed,
-        "Aux": {"api_trace": api_trace},
+        "Aux": aux if isinstance(aux, dict) else {"api_trace": api_trace},
         "meta": meta,
         "findings": findings,
         "failed_findings": failed,

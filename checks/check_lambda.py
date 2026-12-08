@@ -40,7 +40,9 @@ from aws_common import (
     get_traced_client,
     run_check,
     OK, WARN, BAD, NA,
+    AWS_READ_ERRORS, get_account_id, is_missing,
 )
+from kb.runtime_support import runtime_status
 
 # ----------- helpers -----------
 
@@ -52,13 +54,7 @@ SECRET_PATTERNS = [
     r"-----BEGIN[ A-Z]*PRIVATE KEY-----",
 ]
 
-EOL_RUNTIMES = [
-    # heuristic; extend as needed
-    "nodejs12.x", "nodejs10.x", "nodejs8.10",
-    "python3.6", "python3.7", "python3.8",
-    "dotnetcore2.1", "dotnetcore1.0",
-    "ruby2.5", "go1.x-legacy",
-]
+SECRET_NAMES = re.compile(r"password|secret|token|private.?key|api.?key|access.?key", re.I)
 
 def iso_now() -> str:
     from datetime import datetime, timezone
@@ -70,7 +66,7 @@ def make_check(code: str, title: str, scope: str, apis: List[str]) -> str:
 
 def add_finding(findings: List[Dict[str, Any]], code: str, title: str, scope: str,
                 apis: List[str], status_plain: str, details: str, recommendation: str):
-    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA}
+    icon_map = {"OK": OK, "WARN": WARN, "BAD": BAD, "NA": NA, "UNKNOWN": WARN}
     findings.append({
         "Check": make_check(code, title, scope, apis),
         "Status": icon_map.get(status_plain, NA),
@@ -88,6 +84,8 @@ def statements(doc: Dict[str, Any]):
     return [st]
 
 def action_contains_wildcard(stmt: Dict[str, Any]) -> bool:
+    if str(stmt.get("Effect", "")).lower() != "allow":
+        return False
     act = stmt.get("Action")
     if act is None:
         return False
@@ -100,6 +98,8 @@ def action_contains_wildcard(stmt: Dict[str, Any]) -> bool:
     return False
 
 def resource_contains_wildcard(stmt: Dict[str, Any]) -> bool:
+    if str(stmt.get("Effect", "")).lower() != "allow":
+        return False
     res = stmt.get("Resource")
     if res is None:
         return False
@@ -130,6 +130,7 @@ def analyze(args):
 
     api_trace: List[Dict[str, Any]] = []
     sess = get_session(profile, region)
+    account_id = get_account_id(sess, api_trace, profile)
     lmb = get_traced_client(sess, "lambda", api_trace, profile, region)
     iam = get_traced_client(sess, "iam", api_trace, profile, None)
     logs = get_traced_client(sess, "logs", api_trace, profile, region)
@@ -139,16 +140,17 @@ def analyze(args):
     # Base config
     try:
         cfg = lmb.get_function_configuration(FunctionName=fn)
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         meta = {
             "Service": "Lambda",
             "Target": fn,
             "Region": region,
             "Profile": profile or "default",
             "TimeUTC": iso_now(),
+            "AccountId": account_id,
         }
         add_finding(findings, "LAMBDA-999", "Unable to get function configuration", "Function",
-                    ["lambda:GetFunctionConfiguration"], "BAD", f"Error: {e}", "Ensure IAM permissions and correct function name.")
+                    ["lambda:GetFunctionConfiguration"], "UNKNOWN", f"Error: {e}", "Ensure IAM permissions and correct function name.")
         aux = {"api_trace": api_trace}
         return meta, findings, aux
 
@@ -159,9 +161,11 @@ def analyze(args):
         status = "BAD" if auth == "NONE" else "OK"
         add_finding(findings, "LAMBDA-001", "Function URL publicly accessible", "FunctionURL",
                     ["lambda:GetFunctionUrlConfig"], status, f"AuthType={auth}", "Avoid AuthType=NONE; use IAM/AWS_IAM or remove URL.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "LAMBDA-001", "Function URL publicly accessible", "FunctionURL",
-                    ["lambda:GetFunctionUrlConfig"], "OK", "No URL configuration", "Prefer private access patterns unless required.")
+                    ["lambda:GetFunctionUrlConfig"], "OK" if is_missing(exc, "ResourceNotFoundException") else "UNKNOWN",
+                    "No URL configuration" if is_missing(exc, "ResourceNotFoundException") else f"Cannot read: {exc}",
+                    "Prefer private access patterns unless required.")
 
     # LAMBDA-002 Resource-based policy wildcards
     try:
@@ -178,9 +182,11 @@ def analyze(args):
                     ["lambda:GetPolicy"], "BAD" if wide else "OK",
                     "Principal='*' in Allow" if wide else "No obvious wildcard principals.",
                     "Restrict principals and scope with SourceArn/SourceAccount.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "LAMBDA-002", "Resource policy wildcards", "FunctionPolicy",
-                    ["lambda:GetPolicy"], "OK", "No policy attached", "Attach strictly-scoped permissions only if required.")
+                    ["lambda:GetPolicy"], "OK" if is_missing(exc, "ResourceNotFoundException") else "UNKNOWN",
+                    "No policy attached" if is_missing(exc, "ResourceNotFoundException") else f"Cannot read: {exc}",
+                    "Attach strictly-scoped permissions only if required.")
 
     # LAMBDA-003 Dead-letter queue
     dlq = cfg.get("DeadLetterConfig")
@@ -196,15 +202,16 @@ def analyze(args):
         add_finding(findings, "LAMBDA-004", "Async invoke config (retries/backoff)", "Function",
                     ["lambda:GetFunctionEventInvokeConfig"], "OK" if retry is not None else "WARN",
                     f"MaximumRetryAttempts={retry}", "Set reasonable retry/batch settings; avoid infinite retries.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "LAMBDA-004", "Async invoke config (retries/backoff)", "Function",
-                    ["lambda:GetFunctionEventInvokeConfig"], "WARN", "Not configured",
+                    ["lambda:GetFunctionEventInvokeConfig"], "WARN" if is_missing(exc, "ResourceNotFoundException") else "UNKNOWN",
+                    "Not configured" if is_missing(exc, "ResourceNotFoundException") else f"Cannot read: {exc}",
                     "Set MaxRetryAttempts and, if needed, MaximumEventAgeInSeconds.")
 
     # LAMBDA-005 Env vars secrets (heuristic)
     env = (cfg.get("Environment") or {}).get("Variables") or {}
-    env_str = json.dumps(env, ensure_ascii=False)
-    has_secret = any(re.search(p, env_str) for p in SECRET_PATTERNS)
+    has_secret = (any(value and SECRET_NAMES.search(name) for name, value in env.items()) or
+                  any(re.search(p, str(value)) for value in env.values() for p in SECRET_PATTERNS))
     add_finding(findings, "LAMBDA-005", "Environment variables contain secrets (heuristic)", "Function",
                 ["lambda:GetFunctionConfiguration"], "WARN" if has_secret else "OK",
                 "Secret-like patterns found." if has_secret else "No obvious secrets in environment.",
@@ -236,14 +243,16 @@ def analyze(args):
                         ["iam:ListAttachedRolePolicies"], "WARN" if has_admin else "OK",
                         "AdministratorAccess attached." if has_admin else "No AdministratorAccess.",
                         "Replace with least-privilege custom policies.")
-        except ClientError as e:
+        except AWS_READ_ERRORS as e:
             add_finding(findings, "LAMBDA-010", "Role has AdministratorAccess", "Role",
-                        ["iam:ListAttachedRolePolicies"], "WARN", f"Cannot read: {e}",
+                        ["iam:ListAttachedRolePolicies"], "UNKNOWN", f"Cannot read: {e}",
                         "Ensure IAM permissions.")
 
         # Wildcards / PassRole
         try:
             docs: List[Dict[str, Any]] = []
+            if 'lap' not in locals():
+                raise ValueError("Attached role policies could not be read")
             # attached managed policies
             for ap in (lap.get("AttachedPolicies", []) if 'lap' in locals() and isinstance(lap, dict) else []):
                 arn = ap.get("PolicyArn")
@@ -280,9 +289,9 @@ def analyze(args):
                         "WARN" if passrole_unscoped else "OK",
                         "Unscoped PassRole present." if passrole_unscoped else "PassRole appears scoped.",
                         "Limit PassRole to explicit role ARNs with conditions.")
-        except ClientError as e:
+        except (ValueError, *AWS_READ_ERRORS) as e:
             add_finding(findings, "LAMBDA-010", "Role policy analysis", "Role",
-                        ["iam:GetPolicyVersion","iam:GetRolePolicy"], "WARN", f"Cannot analyze: {e}",
+                        ["iam:GetPolicyVersion","iam:GetRolePolicy"], "UNKNOWN", f"Cannot analyze: {e}",
                         "Ensure IAM permissions.")
     else:
         add_finding(findings, "LAMBDA-010", "Role policy analysis", "Role",
@@ -296,17 +305,19 @@ def analyze(args):
                     ["lambda:GetFunctionConcurrency"], "OK" if reserved is not None else "WARN",
                     f"ReservedConcurrentExecutions={reserved}",
                     "Set reserved concurrency to avoid noisy-neighbour & throttle blast radius.")
-    except ClientError:
+    except AWS_READ_ERRORS as exc:
         add_finding(findings, "LAMBDA-011", "Reserved concurrency set", "Function",
-                    ["lambda:GetFunctionConcurrency"], "WARN", "Not configured",
+                    ["lambda:GetFunctionConcurrency"], "UNKNOWN", f"Cannot read: {exc}",
                     "Set reserved concurrency per function.")
 
     # LAMBDA-012 Runtime EOL (heuristic)
     rt = cfg.get("Runtime")
-    is_eol = rt in EOL_RUNTIMES
+    rt_status, lifecycle = runtime_status(rt)
+    if cfg.get("PackageType") == "Image":
+        rt_status, lifecycle = "NA", "Container image runtime must be reviewed separately."
     add_finding(findings, "LAMBDA-012", "Runtime EOL (heuristic)", "Function",
-                ["lambda:GetFunctionConfiguration"], "WARN" if is_eol else "OK",
-                f"Runtime={rt}", "Migrate to a supported runtime.")
+                ["lambda:GetFunctionConfiguration"], rt_status,
+                f"Runtime={rt}; {lifecycle}", "Migrate to a supported runtime.")
 
     # LAMBDA-013 Log group retention
     try:
@@ -322,35 +333,36 @@ def analyze(args):
             add_finding(findings, "LAMBDA-013", "Log retention configured", "Logs",
                         ["logs:DescribeLogGroups"], "WARN", "Log group not found.",
                         "Create log group with explicit retention or let Lambda create then adjust.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "LAMBDA-013", "Log retention configured", "Logs",
-                    ["logs:DescribeLogGroups"], "WARN", f"Cannot read: {e}", "Ensure logs:DescribeLogGroups permission.")
+                    ["logs:DescribeLogGroups"], "UNKNOWN", f"Cannot read: {e}", "Ensure logs:DescribeLogGroups permission.")
 
     # LAMBDA-014 Code signing config
     try:
-        gf = lmb.get_function(FunctionName=fn)
-        csc = gf.get("Configuration", {}).get("CodeSigningConfigArn")
+        gf = lmb.get_function_code_signing_config(FunctionName=fn) if cfg.get("PackageType") != "Image" else {}
+        csc = gf.get("CodeSigningConfigArn")
         add_finding(findings, "LAMBDA-014", "Code signing config attached", "Function",
-                    ["lambda:GetFunction"], "OK" if csc else "WARN",
+                    ["lambda:GetFunctionCodeSigningConfig"], "NA" if cfg.get("PackageType") == "Image" else ("OK" if csc else "WARN"),
                     f"CodeSigningConfigArn={csc}", "Attach CSC to enforce signed code.")
-    except ClientError as e:
+    except AWS_READ_ERRORS as e:
         add_finding(findings, "LAMBDA-014", "Code signing config attached", "Function",
-                    ["lambda:GetFunction"], "WARN", f"Cannot read: {e}", "Ensure permissions.")
+                    ["lambda:GetFunctionCodeSigningConfig"], "UNKNOWN", f"Cannot read: {e}", "Ensure permissions.")
 
     # LAMBDA-015 Layer policies public
     try:
         layers = cfg.get("Layers") or []
         public_layers: List[str] = []
+        layer_errors = []
         for l in layers:
             arn = l.get("Arn") or ""
             # arn:aws:lambda:region:acct:layer:name:version
             parts = arn.split(":")
-            if len(parts) >= 8 and parts[6] == "layer":
-                name = parts[7]
-                version = int(parts[8]) if len(parts) > 8 and parts[8].isdigit() else None
+            if len(parts) == 8 and parts[5] == "layer":
+                name = parts[6]
+                version = int(parts[7]) if parts[7].isdigit() else None
                 if version is not None:
                     try:
-                        pol = lmb.get_layer_version_policy(LayerName=name, VersionNumber=version)
+                        pol = lmb.get_layer_version_policy(LayerName=":".join(parts[:7]), VersionNumber=version)
                         doc = json.loads(pol.get("Policy", "{}"))
                         for st in statements(doc):
                             p = st.get("Principal")
@@ -358,16 +370,23 @@ def analyze(args):
                                 if str(st.get("Effect")).lower() == "allow":
                                     public_layers.append(f"{name}:{version}")
                                     break
-                    except ClientError:
-                        # no policy or forbidden -> ignore
-                        pass
+                    except AWS_READ_ERRORS as exc:
+                        if not is_missing(exc, "ResourceNotFoundException"):
+                            layer_errors.append(f"{name}: {exc}")
+                else:
+                    layer_errors.append(f"Invalid layer version: {arn}")
+            else:
+                layer_errors.append(f"Invalid layer ARN: {arn}")
         add_finding(findings, "LAMBDA-015", "Layer policies public (*)", "Layers",
-                    ["lambda:GetLayerVersionPolicy"], "WARN" if public_layers else "OK",
+                    ["lambda:GetLayerVersionPolicy"], "WARN" if public_layers else ("UNKNOWN" if layer_errors else "OK"),
                     "Public layers: " + ", ".join(public_layers) if public_layers else "No public layer policies detected.",
                     "Avoid public layer policies unless intentionally shared.")
+        if layer_errors:
+            add_finding(findings, "LAMBDA-ERR", "Layer policy coverage incomplete", "Layers",
+                        ["lambda:GetLayerVersionPolicy"], "UNKNOWN", "; ".join(layer_errors), "Ensure access to each layer policy.")
     except Exception as e:
         add_finding(findings, "LAMBDA-015", "Layer policies public (*)", "Layers",
-                    ["lambda:GetLayerVersionPolicy"], "WARN", f"Cannot evaluate: {e}",
+                    ["lambda:GetLayerVersionPolicy"], "UNKNOWN", f"Cannot evaluate: {e}",
                     "Review layer policies and limit principals.")
 
     meta = {
@@ -376,6 +395,7 @@ def analyze(args):
         "Region": region,
         "Profile": profile or "default",
         "TimeUTC": iso_now(),
+        "AccountId": account_id,
     }
     aux = {"api_trace": api_trace}
     return meta, findings, aux
